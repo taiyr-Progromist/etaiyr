@@ -351,6 +351,13 @@ def bootstrap():
             db.session.add(User(login=admin_login,password_hash=generate_password_hash(admin_password),full_name="Главный администратор RT",role="admin"))
             db.session.commit()
 
+
+# Создаём таблицы и проверяем администратора при запуске приложения
+bootstrap()
+
 if __name__ == "__main__":
-    bootstrap()
-    app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
+    app.run(
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "5000")),
+        debug=False
+    )
