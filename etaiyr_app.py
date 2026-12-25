@@ -411,7 +411,7 @@ def bootstrap():
     with app.app_context():
         db.create_all()
         migrate_business_applications()
-        admin_login=os.getenv("ADMIN_LOGIN")
+        admin_login=os.getenv("admin")
         admin_password=os.getenv("1323")
         if admin_login and admin_password and not User.query.filter_by(role="admin").first():
             db.session.add(User(login=admin_login,password_hash=generate_password_hash(admin_password),full_name="Главный администратор RT",role="admin"))
