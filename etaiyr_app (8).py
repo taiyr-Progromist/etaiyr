@@ -1,0 +1,701 @@
+import os, secrets, hashlib
+from datetime import datetime, timedelta
+from functools import wraps
+from flask import Flask, request, redirect, url_for, session, flash, render_template_string
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import generate_password_hash, check_password_hash
+from dotenv import load_dotenv
+from sqlalchemy import inspect, text
+
+load_dotenv()
+app = Flask(__name__)
+app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "CHANGE-ME-BEFORE-DEPLOYMENT")
+db_url = os.getenv("DATABASE_URL", "sqlite:///etaiyr.db")
+if db_url.startswith("postgres://"):
+    db_url = db_url.replace("postgres://", "postgresql://", 1)
+app.config["SQLALCHEMY_DATABASE_URI"] = db_url
+app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+db = SQLAlchemy(app)
+
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    login = db.Column(db.String(80), unique=True, nullable=False)
+    password_hash = db.Column(db.String(255), nullable=False)
+    full_name = db.Column(db.String(160), default="")
+    role = db.Column(db.String(20), default="citizen")
+    blocked = db.Column(db.Boolean, default=False)
+    must_change_password = db.Column(db.Boolean, default=False)
+    otp_method = db.Column(db.String(20), default="")
+    otp_destination = db.Column(db.String(160), default="")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Setting(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    key = db.Column(db.String(80), unique=True, nullable=False)
+    value = db.Column(db.String(255), default="")
+
+class Application(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    title = db.Column(db.String(160), nullable=False)
+    application_type = db.Column(db.String(40), default="general")
+    status = db.Column(db.String(40), default="Принято")
+    review_reason = db.Column(db.String(500), default="")
+    business_name = db.Column(db.String(160), default="")
+    business_type = db.Column(db.String(100), default="")
+    business_description = db.Column(db.String(1000), default="")
+    business_address = db.Column(db.String(250), default="")
+    created_business_id = db.Column(db.Integer, db.ForeignKey("business.id"), nullable=True)
+    user = db.relationship("User")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Business(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    code = db.Column(db.String(30), unique=True, nullable=False)
+    owner_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    owner = db.relationship("User", foreign_keys=[owner_id])
+    name = db.Column(db.String(160), nullable=False)
+    business_type = db.Column(db.String(100), default="")
+    description = db.Column(db.String(1000), default="")
+    address = db.Column(db.String(250), default="")
+    active = db.Column(db.Boolean, default=True)
+    tax_rate = db.Column(db.Float, default=5.0)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class TaxEntry(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    description = db.Column(db.String(160), nullable=False)
+    amount = db.Column(db.Integer, nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class CitizenPassport(db.Model):
+    """Digital RT passport; it can exist before the citizen has an eTaiyr account."""
+    id = db.Column(db.Integer, primary_key=True)
+    passport_number = db.Column(db.String(30), unique=True, nullable=False)
+    full_name = db.Column(db.String(160), nullable=False)
+    birth_date = db.Column(db.String(20), default="")
+    city = db.Column(db.String(100), default="")
+    address = db.Column(db.String(250), default="")
+    photo_url = db.Column(db.String(500), default="")
+    status = db.Column(db.String(30), default="Действует")
+    linked_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), unique=True, nullable=True)
+    linked_user = db.relationship("User", foreign_keys=[linked_user_id])
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class AuditLog(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    actor_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    target_user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)
+    action = db.Column(db.String(250), nullable=False)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+class Notification(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=True)  # NULL means public announcement
+    title = db.Column(db.String(160), nullable=False)
+    message = db.Column(db.String(2000), nullable=False)
+    kind = db.Column(db.String(30), default="Уведомление")
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+
+def log_action(action, target_user_id=None):
+    actor = current_user()
+    db.session.add(AuditLog(actor_id=actor.id if actor else None,
+                            target_user_id=target_user_id, action=action[:250]))
+
+
+def notify_user(user_id, title, message, kind="Уведомление"):
+    db.session.add(Notification(user_id=user_id, title=title[:160],
+                                message=message[:2000], kind=kind[:30]))
+
+
+def get_setting(key, default=""): 
+    item = Setting.query.filter_by(key=key).first()
+    return item.value if item else default
+
+def set_setting(key, value):
+    item = Setting.query.filter_by(key=key).first()
+    if not item:
+        item = Setting(key=key)
+        db.session.add(item)
+    item.value = value
+
+def current_user():
+    return db.session.get(User, session.get("user_id")) if session.get("user_id") else None
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        if not current_user():
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+def admin_required(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        u = current_user()
+        if not u or u.role != "admin":
+            return redirect(url_for("login"))
+        return fn(*args, **kwargs)
+    return wrapper
+
+PAGE = """
+<!doctype html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>eTaiyr — Электронное правительство</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;background:#f2f6fc;color:#172b4d}
+header{background:#0756a5;color:white;padding:18px 5%;display:flex;justify-content:space-between;align-items:center}
+.brand{font-size:23px;font-weight:bold}.sub{font-size:12px;opacity:.85}
+main{max-width:980px;margin:28px auto;padding:0 16px}.card{background:white;border-radius:14px;padding:22px;margin:14px 0;box-shadow:0 4px 18px #1231}
+h1{font-size:25px}h2{font-size:19px;color:#0756a5}input,select,button{width:100%;padding:12px;margin:7px 0;border:1px solid #cbd7e6;border-radius:8px;font-size:15px}
+button{background:#0867bd;color:white;border:0;font-weight:bold;cursor:pointer}a{color:#0756a5}nav a{margin-right:14px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px}.tile{padding:18px;background:#eef5ff;border-radius:10px}
+.notice{background:#fff3cd;padding:12px;border-radius:8px}.msg{color:#9b2525}
+small{color:#61738a}@media(max-width:600px){header{padding:14px;display:block}.brand{margin-bottom:5px}main{margin:15px auto}.card{padding:16px}}
+</style></head><body><header><div><div class="brand">eTaiyr</div><div class="sub">Электронное правительство Республики Тайыр</div></div>
+<div>{% if user %}<a style="color:white" href="/logout">Выйти</a>{% endif %}</div></header><main>
+{% with messages=get_flashed_messages() %}{% for m in messages %}<div class="card msg">{{m}}</div>{% endfor %}{% endwith %}
+""" + "{{ content|safe }}" + """
+</main></body></html>
+"""
+
+def page(content, **ctx):
+    return render_template_string(PAGE, content=render_template_string(content, **ctx), user=current_user())
+
+@app.route("/")
+def home():
+    u = current_user()
+    return redirect(url_for("dashboard") if u else url_for("login"))
+
+@app.route("/login", methods=["GET","POST"])
+def login():
+    if request.method == "POST":
+        login_name = request.form.get("login","").strip()
+        password = request.form.get("password","")
+        u = User.query.filter_by(login=login_name).first()
+        if not u or not check_password_hash(u.password_hash, password) or u.blocked:
+            flash("Неверный логин или пароль либо аккаунт заблокирован.")
+        else:
+            # Вход без одноразового кода: только логин и пароль.
+            session.clear()
+            session["user_id"] = u.id
+            return redirect(url_for("dashboard"))
+    return page("""<div class="card"><h1>Вход в eTaiyr</h1><p>Введите данные аккаунта.</p>
+<form method="post"><input name="login" placeholder="Логин" required autocomplete="username">
+<input name="password" type="password" placeholder="Пароль" required autocomplete="current-password">
+<button>Продолжить</button></form><small>Аккаунты граждан создаёт главный администратор RT.</small></div>""")
+
+@app.route("/choose-otp", methods=["GET","POST"])
+def choose_otp():
+    uid = session.get("pending_user_id")
+    u = db.session.get(User, uid) if uid else None
+    if not u: return redirect(url_for("login"))
+    if request.method == "POST":
+        method = request.form.get("method","")
+        allowed = [x for x in get_setting("allowed_methods","telegram,whatsapp,sms").split(",") if x]
+        if method not in allowed:
+            flash("Этот способ подтверждения не разрешён.")
+        else:
+            session["otp_method"] = method
+            # Реальная отправка подключается после настройки провайдера.
+            code = f"{secrets.randbelow(1000000):06d}"
+            session["otp_hash"] = hashlib.sha256(code.encode()).hexdigest()
+            session["otp_expiry"] = (datetime.utcnow()+timedelta(minutes=5)).timestamp()
+            print(f"[DEV ONLY] eTaiyr OTP for {u.login}: {code}")
+            flash("Для разработки код выведен в консоль сервера. В рабочей версии он будет отправляться через подключённый сервис.")
+            return redirect(url_for("verify_otp"))
+    allowed = [x for x in get_setting("allowed_methods","telegram,whatsapp,sms").split(",") if x]
+    return page("""<div class="card"><h1>Подтверждение входа</h1><p>Выберите способ получения кода.</p>
+<form method="post"><select name="method">{% for x in allowed %}<option value="{{x}}">{{x|capitalize}}</option>{% endfor %}</select>
+<p><small>Получатель: {{destination or 'Не настроен — обратитесь к администратору'}}</small></p><button>Отправить код</button></form></div>""",
+allowed=allowed, destination=u.otp_destination)
+
+@app.route("/verify", methods=["GET","POST"])
+def verify_otp():
+    if not session.get("pending_user_id"): return redirect(url_for("login"))
+    if request.method == "POST":
+        code = request.form.get("code","")
+        expected = session.get("otp_hash","")
+        if datetime.utcnow().timestamp() > session.get("otp_expiry",0):
+            flash("Срок действия кода истёк. Начните вход заново.")
+        elif hashlib.sha256(code.encode()).hexdigest() == expected and len(code)==6:
+            session["user_id"] = session.pop("pending_user_id")
+            for k in ["otp_hash","otp_expiry","otp_method","otp_method_pending"]: session.pop(k,None)
+            return redirect(url_for("dashboard"))
+        else: flash("Неверный код.")
+    return page("""<div class="card"><h1>Введите код</h1><form method="post"><input name="code" inputmode="numeric" maxlength="6" placeholder="6-значный код" required><button>Подтвердить</button></form></div>""")
+
+@app.route("/first-setup", methods=["GET","POST"])
+@login_required
+def first_setup():
+    return redirect(url_for("dashboard"))
+
+@app.route("/dashboard")
+@login_required
+def dashboard():
+    u=current_user()
+    if u.must_change_password: return redirect(url_for("change_password"))
+    if u.role=="admin":
+        return page("""<div class="card"><h1>Панель главного администратора RT</h1><nav><a href="/admin">Управление гражданами</a><a href="/admin/passports">Добавить / выдать электронный паспорт</a><a href="/admin/businesses">Бизнесы</a><a href="/admin/notifications">Уведомления</a><a href="/admin/settings">Настройки</a></nav></div>
+<div class="grid"><div class="tile"><h2>Граждане</h2><p>{{count}} аккаунтов</p></div><div class="tile"><h2>Заявки</h2><p><a href="/admin/applications">Рассмотрение заявок</a> · {{pending}} ожидают</p></div><div class="tile"><h2>Бизнесы</h2><p>{{business_count}} зарегистрировано</p></div><div class="tile"><h2>Безопасность</h2><p>Настройки входа и подтверждения</p></div></div>""",count=User.query.filter_by(role="citizen").count(),pending=Application.query.filter_by(status="На рассмотрении").count(),business_count=Business.query.filter_by(active=True).count())
+    return page("""<div class="card"><h1>Личный кабинет гражданина</h1><p>Добро пожаловать, {{u.full_name or u.login}}!</p>{% for n in announcements %}<div class="notice"><b>{{n.title}}</b><p>{{n.message}}</p><small>{{n.created_at.strftime("%d.%m.%Y %H:%M")}}</small></div>{% endfor %}<p><a href="/notifications">Мои уведомления</a></p><div class="grid">
+<div class="tile"><h2>Цифровой паспорт</h2><p><a href="/passport">Открыть мой паспорт</a></p></div><div class="tile"><h2>Бизнес</h2><p><a href="/business">Мои бизнесы и открытие бизнеса</a></p></div><div class="tile"><h2>Государственные услуги</h2><p>Доступные сервисы</p></div><div class="tile"><h2>Заявления</h2><p><a href="/applications">Мои заявления</a></p></div>{% if businesses %}<div class="tile"><h2>Налоги</h2><p><a href="/taxes">Баланс и платежи</a></p></div>{% endif %}</div></div>""",u=u,businesses=Business.query.filter_by(owner_id=u.id,active=True).all(),announcements=Notification.query.filter_by(user_id=None).order_by(Notification.id.desc()).limit(5).all())
+
+@app.route("/change-password", methods=["GET","POST"])
+@login_required
+def change_password():
+    u=current_user()
+    if request.method=="POST":
+        p=request.form.get("password","")
+        if len(p)<10: flash("Пароль должен содержать не менее 10 символов.")
+        else:
+            u.password_hash=generate_password_hash(p)
+            u.must_change_password=False
+            db.session.commit()
+            return redirect(url_for("dashboard"))
+    return page("""<div class="card"><h1>Смените временный пароль</h1><form method="post"><input type="password" name="password" minlength="10" placeholder="Новый пароль" required><button>Сохранить</button></form></div>""")
+
+@app.route("/admin", methods=["GET","POST"])
+@admin_required
+def admin():
+    if request.method=="POST":
+        login_name=request.form.get("login","").strip()
+        password=request.form.get("password","")
+        full_name=request.form.get("full_name","").strip()
+        if not login_name or len(password)<10:
+            flash("Укажите логин и пароль минимум из 10 символов.")
+        elif User.query.filter_by(login=login_name).first():
+            flash("Такой логин уже существует.")
+        else:
+            new_user=User(login=login_name,password_hash=generate_password_hash(password),full_name=full_name,role="citizen",must_change_password=True)
+            db.session.add(new_user)
+            db.session.flush()
+            log_action(f"Создан аккаунт гражданина #{new_user.id}",new_user.id)
+            db.session.commit()
+            flash("Аккаунт гражданина создан. Передайте ему логин и временный пароль безопасным способом.")
+    users=User.query.filter_by(role="citizen").order_by(User.id.desc()).all()
+    return page("""<div class="card"><h1>Управление гражданами</h1><form method="post"><input name="full_name" placeholder="ФИО гражданина"><input name="login" placeholder="Новый логин" required><input name="password" type="password" placeholder="Временный пароль (10+ символов)" required><button>Создать аккаунт</button></form></div>
+<div class="card"><h2>Список граждан</h2>{% for x in users %}<div class="tile"><b>{{x.full_name or x.login}}</b> — {{x.login}} — {% if x.blocked %}Заблокирован{% else %}Активен{% endif %}
+<form method="post" action="/admin/users/{{x.id}}/edit"><input name="full_name" value="{{x.full_name}}" placeholder="ФИО"><input name="login" value="{{x.login}}" placeholder="Логин" required><button>Сохранить данные</button></form>
+<form method="post" action="/admin/toggle/{{x.id}}"><button style="background:#52677f">{% if x.blocked %}Разблокировать{% else %}Заблокировать{% endif %}</button></form>
+<form method="post" action="/admin/users/{{x.id}}/reset-password"><input name="password" type="password" minlength="10" placeholder="Новый временный пароль (10+ символов)" required><button>Сбросить пароль</button></form>
+<p><a href="/admin/users/{{x.id}}/history">История действий</a></p>
+<form method="post" action="/admin/users/{{x.id}}/delete" onsubmit="return confirm('Удалить аккаунт гражданина?')"><button style="background:#a83232">Удалить аккаунт</button></form></div>{% else %}<p>Граждан пока нет.</p>{% endfor %}</div>""",users=users)
+
+@app.route("/admin/passports", methods=["GET", "POST"])
+@admin_required
+def admin_passports():
+    if request.method == "POST":
+        full_name = request.form.get("full_name", "").strip()
+        birth_date = request.form.get("birth_date", "").strip()
+        city = request.form.get("city", "").strip()
+        address = request.form.get("address", "").strip()
+        photo_url = request.form.get("photo_url", "").strip()
+        user_id = request.form.get("user_id", type=int)
+        citizen = db.session.get(User, user_id) if user_id else None
+        if not full_name or not birth_date or not city:
+            flash("Укажите ФИО, дату рождения и город.")
+        elif user_id and (not citizen or citizen.role != "citizen"):
+            flash("Выберите существующий аккаунт гражданина или оставьте паспорт без привязки.")
+        elif citizen and CitizenPassport.query.filter_by(linked_user_id=citizen.id).first():
+            flash("У выбранного аккаунта уже есть паспорт.")
+        else:
+            passport = CitizenPassport(
+                passport_number="PENDING-" + secrets.token_hex(6).upper(),
+                full_name=full_name,
+                birth_date=birth_date,
+                city=city,
+                address=address,
+                photo_url=photo_url[:500],
+                linked_user_id=citizen.id if citizen else None,
+            )
+            db.session.add(passport)
+            db.session.flush()
+            log_action(f"Выдан паспорт {passport.passport_number}",citizen.id if citizen else None)
+            passport.passport_number = f"RT-PAS-{passport.id:06d}"
+            db.session.commit()
+            if citizen:
+                flash(f"Паспорт {passport.passport_number} выдан и привязан к аккаунту {citizen.login}.")
+            else:
+                flash(f"Паспорт {passport.passport_number} выдан без привязки к аккаунту. Его можно привязать позже.")
+        return redirect(url_for("admin_passports"))
+
+    passports = CitizenPassport.query.order_by(CitizenPassport.id.desc()).all()
+    citizens = User.query.filter_by(role="citizen", blocked=False).order_by(User.full_name.asc()).all()
+    citizens = [c for c in citizens if not CitizenPassport.query.filter_by(linked_user_id=c.id).first()]
+    return page("""<div class="card"><h1>Электронные паспорта RT</h1>
+<p>Можно выдать паспорт человеку, у которого ещё нет аккаунта eTaiyr.</p>
+<form method="post"><input name="full_name" maxlength="160" placeholder="ФИО гражданина" required>
+<label>Дата рождения</label><input type="date" name="birth_date" required>
+<input name="city" maxlength="100" placeholder="Город" required>
+<input name="address" maxlength="250" placeholder="Адрес проживания">
+<input name="photo_url" maxlength="500" placeholder="Ссылка на фотографию (необязательно)">
+<label>Аккаунт владельца паспорта</label>
+<select name="user_id"><option value="">Пока без аккаунта — привязать позже</option>{% for c in citizens %}<option value="{{c.id}}">{{c.full_name or c.login}} — {{c.login}}</option>{% endfor %}</select>
+<button>Сохранить и выдать паспорт</button></form></div>
+<div class="card"><h2>Реестр паспортов</h2>
+{% for p in passports %}<div class="tile"><h2>{{p.full_name}}</h2>
+<p><b>Номер:</b> {{p.passport_number}}<br><b>Дата рождения:</b> {{p.birth_date}}<br><b>Город:</b> {{p.city}}<br><b>Адрес:</b> {{p.address or 'Не указан'}}</p>
+{% if p.photo_url %}<p><a href="{{p.photo_url}}" target="_blank" rel="noopener">Открыть фотографию</a></p>{% endif %}
+{% if p.linked_user %}<p>Привязан к аккаунту: {{p.linked_user.login}}</p><form method="post" action="/admin/passports/{{p.id}}/unlink"><button style="background:#52677f">Отвязать аккаунт</button></form>{% else %}<form method="post" action="/admin/passports/{{p.id}}/link"><select name="user_id" required><option value="">Выберите аккаунт для привязки</option>{% for c in citizens %}<option value="{{c.id}}">{{c.full_name or c.login}} — {{c.login}}</option>{% endfor %}</select><button>Привязать аккаунт</button></form><small>Если человек пока не зарегистрирован, оставьте паспорт без привязки.</small>{% endif %}
+<form method="post" action="/admin/passports/{{p.id}}/edit"><input name="full_name" value="{{p.full_name}}" placeholder="ФИО" required><input type="date" name="birth_date" value="{{p.birth_date}}"><input name="city" value="{{p.city}}" placeholder="Город"><input name="address" value="{{p.address}}" placeholder="Адрес"><input name="photo_url" value="{{p.photo_url}}" placeholder="Ссылка на фото"><button>Сохранить данные паспорта</button></form>
+<form method="post" action="/admin/passports/{{p.id}}/status"><select name="status"><option {% if p.status=='Действует' %}selected{% endif %}>Действует</option><option {% if p.status=='Приостановлен' %}selected{% endif %}>Приостановлен</option><option {% if p.status=='Аннулирован' %}selected{% endif %}>Аннулирован</option></select><button>Изменить статус</button></form></div>{% else %}<p>Паспорта пока не выданы.</p>{% endfor %}</div>""", passports=passports, citizens=citizens)
+
+@app.route("/admin/passports/<int:passport_id>/link", methods=["POST"])
+@admin_required
+def link_passport(passport_id):
+    passport = db.session.get(CitizenPassport, passport_id)
+    user_id = request.form.get("user_id", type=int)
+    citizen = db.session.get(User, user_id) if user_id else None
+    if not passport:
+        return "Паспорт не найден", 404
+    if not citizen or citizen.role != "citizen":
+        flash("Выберите существующий аккаунт гражданина.")
+    elif passport.linked_user_id:
+        flash("Этот паспорт уже привязан к аккаунту.")
+    elif CitizenPassport.query.filter_by(linked_user_id=citizen.id).first():
+        flash("У этого аккаунта уже есть привязанный паспорт.")
+    else:
+        passport.linked_user_id = citizen.id
+        db.session.commit()
+        flash("Паспорт привязан к аккаунту гражданина.")
+    return redirect(url_for("admin_passports"))
+
+@app.route("/passport")
+@login_required
+def citizen_passport():
+    u = current_user()
+    passport = CitizenPassport.query.filter_by(linked_user_id=u.id).first()
+    if not passport:
+        return page("""<div class="card"><h1>Электронный паспорт</h1><p>Паспорт ещё не привязан к вашему аккаунту. Обратитесь к администратору RT.</p></div>""")
+    return page("""<div class="card"><h1>Электронный паспорт Республики Тайыр</h1>
+<p><b>Статус:</b> {{p.status}}</p>{% if p.status != "Действует" %}<div class="notice">Действие паспорта приостановлено или документ аннулирован. Обратитесь к администрации RT.</div>{% endif %}<p><b>Номер паспорта:</b> {{p.passport_number}}</p><p><b>ФИО:</b> {{p.full_name}}</p>
+<p><b>Дата рождения:</b> {{p.birth_date}}</p><p><b>Город:</b> {{p.city}}</p>
+<p><b>Адрес:</b> {{p.address or 'Не указан'}}</p>
+{% if p.photo_url %}<p><img src="{{p.photo_url}}" alt="Фотография для паспорта" style="max-width:180px;border-radius:10px"></p>{% endif %}
+<small>Цифровой документ внутренней системы Республики Тайыр. Не является государственным документом Республики Казахстан.</small></div>""", p=passport)
+
+@app.route("/admin/toggle/<int:user_id>", methods=["POST"])
+@admin_required
+def toggle_user(user_id):
+    u=db.session.get(User,user_id)
+    if u and u.role=="citizen":
+        u.blocked=not u.blocked
+        log_action(f"Аккаунт гражданина #{u.id}: {'заблокирован' if u.blocked else 'разблокирован'}",u.id)
+        db.session.commit()
+    return redirect(url_for("admin"))
+
+@app.route("/admin/settings", methods=["GET","POST"])
+@admin_required
+def admin_settings():
+    if request.method=="POST":
+        set_setting("allowed_methods", ",".join(request.form.getlist("methods")))
+        db.session.commit()
+        flash("Настройки сохранены.")
+    allowed=get_setting("allowed_methods","telegram,whatsapp,sms").split(",")
+    return page("""<div class="card"><h1>Настройки безопасности</h1><form method="post">{% for x in ['telegram','whatsapp','sms'] %}<label><input style="width:auto" type="checkbox" name="methods" value="{{x}}" {% if x in allowed %}checked{% endif %}> {{x|capitalize}}</label><br>{% endfor %}<button>Сохранить</button></form></div>""",allowed=allowed)
+
+@app.route("/business", methods=["GET","POST"])
+@login_required
+def business_portal():
+    u=current_user()
+    if u.role != "citizen": return redirect(url_for("dashboard"))
+    if request.method=="POST":
+        if get_setting("business_applications_enabled", "yes") != "yes":
+            flash("Приём заявок на открытие бизнеса временно закрыт.")
+        else:
+            name=request.form.get("business_name", "").strip()
+            kind=request.form.get("business_type", "").strip()
+            description=request.form.get("description", "").strip()
+            address=request.form.get("address", "").strip()
+            if not name or not kind or not address:
+                flash("Заполните название, тип и адрес бизнеса.")
+            elif Application.query.filter_by(user_id=u.id, application_type="business", status="На рассмотрении").first():
+                flash("У вас уже есть заявка на открытие бизнеса на рассмотрении.")
+            else:
+                item=Application(user_id=u.id,title="Открытие бизнеса: "+name,
+                    application_type="business",status="На рассмотрении",
+                    business_name=name,business_type=kind,
+                    business_description=description,business_address=address)
+                db.session.add(item); db.session.commit()
+                flash(f"Заявка BIZ-{item.id:04d} отправлена. После одобрения бизнес создастся автоматически.")
+        return redirect(url_for("business_portal"))
+    businesses=Business.query.filter_by(owner_id=u.id,active=True).order_by(Business.id.desc()).all()
+    requests=Application.query.filter_by(user_id=u.id,application_type="business").order_by(Application.id.desc()).all()
+    return page("""<div class="card"><h1>Бизнес</h1><p>Здесь отображаются ваши зарегистрированные бизнесы. После одобрения заявки система создаёт бизнес автоматически.</p>
+{% for b in businesses %}<div class="tile"><h2>{{b.name}}</h2><p><b>ID:</b> {{b.code}} · <b>Тип:</b> {{b.business_type}}</p><p>{{b.description}}<br>{{b.address}}</p><p><a href="/taxes">Перейти к налогам</a></p></div>{% else %}<p>У вас пока нет зарегистрированного бизнеса.</p>{% endfor %}</div>
+<div class="card"><h2>Подать заявку на открытие бизнеса</h2><form method="post"><input name="business_name" maxlength="160" placeholder="Название бизнеса" required><input name="business_type" maxlength="100" placeholder="Тип бизнеса (например, магазин)" required><input name="address" maxlength="250" placeholder="Адрес бизнеса" required><input name="description" maxlength="1000" placeholder="Краткое описание (необязательно)"><button>Отправить заявку</button></form></div>
+<div class="card"><h2>Заявки на открытие бизнеса</h2>{% for x in requests %}<p><b>BIZ-{{'%04d'|format(x.id)}}</b> — {{x.business_name}} — <b>{{x.status}}</b>{% if x.review_reason %}<br><small>Комментарий: {{x.review_reason}}</small>{% endif %}{% if x.created_business_id %}<br><small>Создан бизнес ID: {{x.created_business_id}}</small>{% endif %}</p>{% else %}<p>Заявок пока нет.</p>{% endfor %}</div>""",businesses=businesses,requests=requests)
+
+@app.route("/applications", methods=["GET","POST"])
+@login_required
+def applications():
+    u=current_user()
+    if request.method=="POST":
+        title=request.form.get("title","").strip()
+        if title:
+            db.session.add(Application(user_id=u.id,title=title,application_type="general",status="На рассмотрении")); db.session.commit()
+    items=Application.query.filter_by(user_id=u.id).order_by(Application.id.desc()).all()
+    return page("""<div class="card"><h1>Мои заявления</h1><form method="post"><input name="title" placeholder="Название заявления" required><button>Подать заявление</button></form>{% for x in items %}<p>{{x.title}} — <b>{{x.status}}</b>{% if x.review_reason %}<br><small>Комментарий: {{x.review_reason}}</small>{% endif %}</p>{% else %}<p>Заявлений пока нет.</p>{% endfor %}</div>""",items=items)
+
+@app.route("/admin/applications")
+@admin_required
+def admin_applications():
+    items=Application.query.order_by(Application.id.desc()).all()
+    return page("""<div class="card"><h1>Рассмотрение заявок</h1><p>Одобрение бизнес-заявки автоматически создаёт бизнес и связывает его с гражданином.</p>
+{% for x in items %}<div class="tile"><h2>{{x.title}}</h2><p>Заявка #{{x.id}} · {{x.application_type}} · Гражданин: {{x.user.full_name or x.user.login}}</p>
+{% if x.application_type=='business' %}<p>Название: {{x.business_name}}<br>Тип: {{x.business_type}}<br>Адрес: {{x.business_address}}<br>Описание: {{x.business_description}}</p>{% endif %}
+<p><b>Статус: {{x.status}}</b></p>{% if x.review_reason %}<p>Комментарий: {{x.review_reason}}</p>{% endif %}
+{% if x.status=='На рассмотрении' %}<form method="post" action="/admin/applications/{{x.id}}/approve"><button>Одобрить{% if x.application_type=='business' %} и создать бизнес{% endif %}</button></form><form method="post" action="/admin/applications/{{x.id}}/reject"><input name="reason" maxlength="500" placeholder="Причина отказа (обязательно)" required><button style="background:#a83232">Отклонить</button></form>{% elif x.created_business_id %}<p>Бизнес создан: ID {{x.created_business_id}}</p>{% endif %}</div>{% else %}<p>Заявок пока нет.</p>{% endfor %}</div>""",items=items)
+
+@app.route("/admin/applications/<int:application_id>/approve", methods=["POST"])
+@admin_required
+def approve_application(application_id):
+    item=db.session.get(Application,application_id)
+    if not item: return "Заявка не найдена",404
+    if item.status != "На рассмотрении":
+        flash("Эта заявка уже обработана."); return redirect(url_for("admin_applications"))
+    try:
+        if item.application_type == "business":
+            if item.created_business_id:
+                flash("Бизнес по этой заявке уже существует."); return redirect(url_for("admin_applications"))
+            business=Business(owner_id=item.user_id,name=item.business_name,
+                business_type=item.business_type,description=item.business_description,
+                address=item.business_address,code=f"RT-BIZ-{item.id:06d}")
+            db.session.add(business)
+            db.session.flush()
+            item.created_business_id=business.id
+        item.status="Одобрена"
+        item.review_reason=""
+        if item.application_type == "business":
+            notify_user(item.user_id, "Заявка одобрена", f"Ваша заявка на бизнес «{item.business_name}» одобрена. Бизнес создан.", "Решение заявления")
+        else:
+            notify_user(item.user_id, "Заявка одобрена", f"Ваше заявление «{item.title}» одобрено.", "Решение заявления")
+        log_action(f"Одобрена заявка #{item.id}", item.user_id)
+        db.session.commit()
+        flash("Заявка одобрена. Бизнес автоматически создан и привязан к гражданину." if item.application_type=="business" else "Заявка одобрена.")
+    except Exception:
+        db.session.rollback()
+        app.logger.exception("Application approval failed")
+        flash("Не удалось обработать заявку. Проверьте данные и повторите.")
+    return redirect(url_for("admin_applications"))
+
+@app.route("/admin/applications/<int:application_id>/reject", methods=["POST"])
+@admin_required
+def reject_application(application_id):
+    item=db.session.get(Application,application_id)
+    if not item: return "Заявка не найдена",404
+    reason=request.form.get("reason", "").strip()
+    if item.status != "На рассмотрении": flash("Эта заявка уже обработана.")
+    elif not reason: flash("Укажите причину отказа.")
+    else:
+        item.status="Отклонена"; item.review_reason=reason[:500]
+        notify_user(item.user_id, "Заявка отклонена", f"Заявление «{item.title}» отклонено. Причина: {reason[:450]}", "Решение заявления")
+        log_action(f"Отклонена заявка #{item.id}", item.user_id)
+        db.session.commit()
+        flash("Заявка отклонена. Причина доступна гражданину в личном кабинете.")
+    return redirect(url_for("admin_applications"))
+
+@app.route("/taxes")
+@login_required
+def taxes():
+    u=current_user()
+    businesses=Business.query.filter_by(owner_id=u.id,active=True).all()
+    if u.role != "admin" and not businesses:
+        flash("Раздел «Налоги» доступен только гражданам с зарегистрированным бизнесом.")
+        return redirect(url_for("business_portal"))
+    entries=TaxEntry.query.filter_by(user_id=u.id).order_by(TaxEntry.id.desc()).all()
+    balance=sum(x.amount for x in entries)
+    return page("""<div class="card"><h1>Налоги</h1><p>Налоговый раздел доступен, так как у вас есть зарегистрированный бизнес.</p><h2>Баланс: {{balance}} ₸</h2><p>История платежей и начислений</p>{% for x in entries %}<p>{{x.description}} — {{x.amount}} ₸</p>{% else %}<p>Записей пока нет.</p>{% endfor %}</div>""",balance=balance,entries=entries)
+
+@app.route("/admin/users/<int:user_id>/edit", methods=["POST"])
+@admin_required
+def admin_edit_user(user_id):
+    u=db.session.get(User,user_id)
+    if not u or u.role!="citizen": return "Гражданин не найден",404
+    new_login=request.form.get("login","").strip()[:80]
+    if not new_login:
+        flash("Логин не может быть пустым.")
+    elif User.query.filter(User.login==new_login,User.id!=u.id).first():
+        flash("Этот логин уже занят.")
+    else:
+        u.full_name=request.form.get("full_name","").strip()[:160]
+        u.login=new_login
+        log_action(f"Изменены данные гражданина #{u.id}",u.id)
+        db.session.commit(); flash("Данные гражданина обновлены.")
+    return redirect(url_for("admin"))
+
+@app.route("/admin/users/<int:user_id>/reset-password", methods=["POST"])
+@admin_required
+def admin_reset_password(user_id):
+    u=db.session.get(User,user_id); password=request.form.get("password","")
+    if not u or u.role!="citizen": return "Гражданин не найден",404
+    if len(password)<10: flash("Пароль должен содержать не менее 10 символов.")
+    else:
+        u.password_hash=generate_password_hash(password); u.must_change_password=True
+        log_action(f"Сброшен пароль гражданина #{u.id}",u.id)
+        db.session.commit(); flash("Пароль изменён. При следующем входе гражданин должен установить новый пароль.")
+    return redirect(url_for("admin"))
+
+@app.route("/admin/users/<int:user_id>/delete", methods=["POST"])
+@admin_required
+def admin_delete_user(user_id):
+    u=db.session.get(User,user_id)
+    if not u or u.role!="citizen": return "Гражданин не найден",404
+    # Keep business and application history intact; detach passport and remove account-linked notifications.
+    CitizenPassport.query.filter_by(linked_user_id=u.id).update({"linked_user_id":None})
+    Notification.query.filter_by(user_id=u.id).delete()
+    AuditLog.query.filter_by(target_user_id=u.id).update({"target_user_id":None})
+    AuditLog.query.filter_by(actor_id=u.id).update({"actor_id":None})
+    Application.query.filter_by(user_id=u.id).delete()
+    TaxEntry.query.filter_by(user_id=u.id).delete()
+    Business.query.filter_by(owner_id=u.id).delete()
+    db.session.delete(u); db.session.commit(); flash("Аккаунт удалён. Бизнесы деактивированы, паспорта отвязаны.")
+    return redirect(url_for("admin"))
+
+@app.route("/admin/users/<int:user_id>/history")
+@admin_required
+def admin_user_history(user_id):
+    u=db.session.get(User,user_id)
+    if not u: return "Гражданин не найден",404
+    logs=AuditLog.query.filter_by(target_user_id=u.id).order_by(AuditLog.id.desc()).all()
+    return page("""<div class="card"><h1>История гражданина</h1><p>{{u.full_name or u.login}} — {{u.login}}</p>{% for x in logs %}<p>{{x.created_at.strftime('%d.%m.%Y %H:%M')}} — {{x.action}}</p>{% else %}<p>Записей пока нет. Новые административные действия будут записываться.</p>{% endfor %}</div>""",u=u,logs=logs)
+
+@app.route("/admin/passports/<int:passport_id>/edit", methods=["POST"])
+@admin_required
+def admin_edit_passport(passport_id):
+    p=db.session.get(CitizenPassport,passport_id)
+    if not p: return "Паспорт не найден",404
+    p.full_name=request.form.get("full_name","").strip()[:160]
+    p.birth_date=request.form.get("birth_date","")[:20]
+    p.city=request.form.get("city","").strip()[:100]
+    p.address=request.form.get("address","").strip()[:250]
+    p.photo_url=request.form.get("photo_url","").strip()[:500]
+    log_action(f"Изменены данные паспорта {p.passport_number}",p.linked_user_id)
+    db.session.commit(); flash("Паспортные данные обновлены.")
+    return redirect(url_for("admin_passports"))
+
+@app.route("/admin/passports/<int:passport_id>/status", methods=["POST"])
+@admin_required
+def admin_passport_status(passport_id):
+    p=db.session.get(CitizenPassport,passport_id)
+    if not p: return "Паспорт не найден",404
+    status=request.form.get("status","")
+    if status not in ["Действует","Приостановлен","Аннулирован"]: flash("Неизвестный статус паспорта.")
+    else:
+        p.status=status; log_action(f"Статус паспорта {p.passport_number}: {status}",p.linked_user_id)
+        if p.linked_user_id: notify_user(p.linked_user_id,"Изменён статус паспорта",f"Статус вашего паспорта: {status}.","Паспорт")
+        db.session.commit(); flash("Статус паспорта обновлён.")
+    return redirect(url_for("admin_passports"))
+
+@app.route("/admin/passports/<int:passport_id>/unlink", methods=["POST"])
+@admin_required
+def admin_unlink_passport(passport_id):
+    p=db.session.get(CitizenPassport,passport_id)
+    if not p: return "Паспорт не найден",404
+    old=p.linked_user_id; p.linked_user_id=None
+    log_action(f"Паспорт {p.passport_number} отвязан от аккаунта",old)
+    db.session.commit(); flash("Паспорт отвязан от аккаунта.")
+    return redirect(url_for("admin_passports"))
+
+@app.route("/admin/businesses", methods=["GET","POST"])
+@admin_required
+def admin_businesses():
+    if request.method=="POST":
+        b=db.session.get(Business,request.form.get("business_id",type=int))
+        if not b: flash("Бизнес не найден.")
+        else:
+            action=request.form.get("action")
+            if action=="tax":
+                try: b.tax_rate=max(0,min(100,float(request.form.get("tax_rate","5"))))
+                except ValueError: flash("Укажите корректную налоговую ставку.")
+                else: log_action(f"Изменена ставка налога бизнеса {b.code}: {b.tax_rate}%",b.owner_id); db.session.commit(); flash("Налоговая ставка обновлена.")
+            elif action=="toggle":
+                b.active=not b.active; log_action(f"Бизнес {b.code}: {'активен' if b.active else 'заблокирован'}",b.owner_id); db.session.commit(); flash("Статус бизнеса изменён.")
+        return redirect(url_for("admin_businesses"))
+    items=Business.query.order_by(Business.id.desc()).all()
+    return page("""<div class="card"><h1>Управление бизнесом</h1>{% for b in items %}<div class="tile"><h2>{{b.name}}</h2><p>{{b.code}} · Владелец: {{b.owner.login if b.owner else 'аккаунт удалён'}} · {% if b.active %}Активен{% else %}Заблокирован{% endif %}</p><form method="post"><input type="hidden" name="business_id" value="{{b.id}}"><input type="hidden" name="action" value="tax"><label>Налоговая ставка, %</label><input type="number" name="tax_rate" min="0" max="100" step="0.1" value="{{b.tax_rate}}"><button>Сохранить ставку</button></form><form method="post"><input type="hidden" name="business_id" value="{{b.id}}"><input type="hidden" name="action" value="toggle"><button style="background:#52677f">{% if b.active %}Заблокировать бизнес{% else %}Разблокировать бизнес{% endif %}</button></form></div>{% else %}<p>Бизнесов пока нет.</p>{% endfor %}</div>""",items=items)
+
+@app.route("/admin/notifications", methods=["GET","POST"])
+@admin_required
+def admin_notifications():
+    if request.method=="POST":
+        title=request.form.get("title","").strip(); message=request.form.get("message","").strip()
+        target=request.form.get("target","all")
+        kind=request.form.get("kind","Общее уведомление")[:30]
+        if not title or not message: flash("Заполните заголовок и текст уведомления.")
+        elif target=="announcement":
+            db.session.add(Notification(user_id=None,title=title,message=message,kind="Объявление")); log_action("Опубликовано объявление на главной странице")
+            db.session.commit(); flash("Объявление опубликовано на главной странице граждан.")
+        elif target=="all":
+            for citizen in User.query.filter_by(role="citizen").all(): notify_user(citizen.id,title,message,kind)
+            log_action("Отправлено уведомление всем гражданам"); db.session.commit(); flash("Уведомление отправлено всем гражданам.")
+        else:
+            citizen=db.session.get(User,request.form.get("user_id",type=int))
+            if not citizen or citizen.role!="citizen": flash("Выберите гражданина.")
+            else:
+                notify_user(citizen.id,title,message,kind); log_action(f"Отправлено личное уведомление гражданину #{citizen.id}",citizen.id)
+                db.session.commit(); flash("Уведомление отправлено гражданину.")
+        return redirect(url_for("admin_notifications"))
+    citizens=User.query.filter_by(role="citizen").order_by(User.full_name.asc()).all()
+    return page("""<div class="card"><h1>Уведомления и объявления</h1><form method="post"><input name="title" maxlength="160" placeholder="Заголовок" required><input name="message" maxlength="2000" placeholder="Текст сообщения" required><label>Тип уведомления</label><select name="kind"><option>Общее уведомление</option><option>Новое правило</option><option>Решение заявления</option><option>Важное объявление</option></select><label>Кому отправить</label><select name="target"><option value="all">Всем гражданам</option><option value="announcement">Объявление на главной</option><option value="one">Одному гражданину</option></select><select name="user_id"><option value="">Выберите гражданина (для личного уведомления)</option>{% for c in citizens %}<option value="{{c.id}}">{{c.full_name or c.login}} — {{c.login}}</option>{% endfor %}</select><button>Отправить / опубликовать</button></form></div><div class="card"><h2>Последние объявления</h2>{% for n in announcements %}<p><b>{{n.title}}</b><br>{{n.message}}</p>{% else %}<p>Объявлений пока нет.</p>{% endfor %}</div>""",citizens=citizens,announcements=Notification.query.filter_by(user_id=None).order_by(Notification.id.desc()).limit(20).all())
+
+@app.route("/notifications")
+@login_required
+def citizen_notifications():
+    u=current_user(); items=Notification.query.filter_by(user_id=u.id).order_by(Notification.id.desc()).all()
+    return page("""<div class="card"><h1>Мои уведомления</h1>{% for n in items %}<div class="tile"><small>{{n.kind}} · {{n.created_at.strftime('%d.%m.%Y %H:%M')}}</small><h2>{{n.title}}</h2><p>{{n.message}}</p></div>{% else %}<p>Уведомлений пока нет.</p>{% endfor %}</div>""",items=items)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect(url_for("login"))
+
+def migrate_business_applications():
+    """Add the new application fields to databases created by the starter version."""
+    inspector = inspect(db.engine)
+    if "application" not in inspector.get_table_names():
+        return
+    existing = {column["name"] for column in inspector.get_columns("application")}
+    additions = {
+        "application_type": "VARCHAR(40) DEFAULT 'general'",
+        "review_reason": "VARCHAR(500) DEFAULT ''",
+        "business_name": "VARCHAR(160) DEFAULT ''",
+        "business_type": "VARCHAR(100) DEFAULT ''",
+        "business_description": "VARCHAR(1000) DEFAULT ''",
+        "business_address": "VARCHAR(250) DEFAULT ''",
+        "created_business_id": "INTEGER",
+    }
+    for column, sql_type in additions.items():
+        if column not in existing:
+            db.session.execute(text(f"ALTER TABLE application ADD COLUMN {column} {sql_type}"))
+    db.session.commit()
+    # Safe additive migrations for existing installations.
+    for table, column, sql_type in [
+        ("business", "tax_rate", "FLOAT DEFAULT 5.0"),
+        ("citizen_passport", "status", "VARCHAR(30) DEFAULT 'Действует'"),
+    ]:
+        if table in inspect(db.engine).get_table_names():
+            cols={c["name"] for c in inspect(db.engine).get_columns(table)}
+            if column not in cols:
+                db.session.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}"))
+    db.session.commit()
+
+def bootstrap():
+    with app.app_context():
+        db.create_all()
+        migrate_business_applications()
+        admin_login=os.getenv("ADMIN_LOGIN")
+        admin_password=os.getenv("ADMIN_BOOTSTRAP_PASSWORD")
+        if admin_login and admin_password and not User.query.filter_by(role="admin").first():
+            db.session.add(User(login=admin_login,password_hash=generate_password_hash(admin_password),full_name="Главный администратор RT",role="admin"))
+            db.session.commit()
+
+# IMPORTANT: Gunicorn imports this module; initialize the database on import too.
+# This ensures tables exist when Render starts the app with: gunicorn app:app
+bootstrap()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0",port=int(os.getenv("PORT","5000")),debug=False)
